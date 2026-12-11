@@ -26,6 +26,7 @@ CORE_HEADERS = {NAME, PHONE, CITY, AGE, APPLY_ID}
 DEFAULT_TAB = "Отклики"
 MOSCOW = ZoneInfo("Europe/Moscow")
 AVITO = "https://api.avito.ru"
+CHECKPOINT_VERSION = 2
 
 
 class SyncError(Exception):
@@ -83,6 +84,8 @@ class Avito:
         }
         self.titles = {}
         self.listed_titles = None
+        self.resume_cities = {}
+        self.resume_lookup_failed = False
         self.last_request = 0
         self.missing_details = 0
 
@@ -166,6 +169,27 @@ class Avito:
                 page_number += 1
         return self.listed_titles.get(str(vacancy_id), "")
 
+    def resume_city(self, resume_id):
+        resume_id = str(resume_id)
+        if not resume_id.isascii() or not resume_id.isdecimal():
+            return ""
+        if resume_id not in self.resume_cities:
+            if self.resume_lookup_failed:
+                return ""
+            try:
+                data = self.call("GET", f"/job/v2/resumes/{resume_id}",
+                                 params={"fields": "address_details", "params": "address", "photos": "false"})
+                details = data.get("address_details") if isinstance(data, dict) else None
+                city = city_from_location(details.get("location")) if isinstance(details, dict) else ""
+            except SyncError as error:
+                city = ""
+                if not isinstance(error, HttpError) or error.status not in (400, 403, 404, 410):
+                    self.resume_lookup_failed = True
+                    status = f"HTTP {error.status}" if isinstance(error, HttpError) else "ошибка запроса"
+                    logging.warning("Авито: чтение локаций резюме прервано (%s). Импорт откликов продолжается.", status)
+            self.resume_cities[resume_id] = city
+        return self.resume_cities[resume_id]
+
 
 def clean(value):
     return " ".join(str(value).split()) if value is not None else ""
@@ -213,13 +237,21 @@ def moscow_timestamp(value):
     return timestamp.astimezone(MOSCOW).strftime("%Y-%m-%d %H:%M")
 
 
+def city_from_location(value):
+    location = clean(value)
+    if re.search(r"\b(?:обл(?:асть)?|край|респ(?:ублика)?|округ|ао)\b", location.casefold()):
+        return ""
+    return location
+
+
 def application_row(application, title, today, account_name):
     applicant = (application.get("applicant") or {}).get("data") or {}
     enriched = application.get("enriched_properties") or {}
     full_name = applicant.get("full_name") or {}
     answers = (application.get("prevalidation") or {}).get("summary") or []
     by_variable = {item.get("variable"): item.get("value") for item in answers if item}
-    by_label = {clean(item.get("label")).casefold(): item.get("value") for item in answers if item}
+    by_label = {clean(item.get("label")).casefold().replace("ё", "е").rstrip(" :?!"): item.get("value")
+                for item in answers if item}
 
     structured_name = " ".join(clean(full_name.get(field))
                                for field in ("last_name", "first_name", "patronymic")).strip()
@@ -232,7 +264,11 @@ def application_row(application, title, today, account_name):
     values.extend(item.get("value") for item in phones if item)
     values.append(by_variable.get("job_phone") or by_label.get("телефон"))
     phone = next(filter(None, map(phone_key, values)), "")
-    city = clean(by_variable.get("job_city") or by_label.get("город"))
+    city_labels = ("город", "город проживания", "ваш город", "в каком городе вы живете",
+                   "в каком городе вы проживаете")
+    city = clean(by_variable.get("job_city"))
+    if not city:
+        city = next(filter(None, (clean(by_label.get(label)) for label in city_labels)), "")
     age = (stated_age((enriched.get("age") or {}).get("value"))
            or stated_age(by_label.get("возраст"))
            or years(applicant.get("birthday") or by_variable.get("job_birthdate")
@@ -446,7 +482,8 @@ def date_from(today, checkpoint):
         raise SyncError("Проверьте AVITO_SYNC_FROM и файл состояния. Формат даты YYYY-MM-DD.") from None
     if initial > today:
         raise SyncError("Дата AVITO_SYNC_FROM находится в будущем")
-    if state.get("initial") != initial.isoformat():
+    # Replay the configured period once after adding resume city enrichment.
+    if state.get("initial") != initial.isoformat() or state.get("version") != CHECKPOINT_VERSION:
         last_success = None
     start = max(initial, last_success - timedelta(days=1)) if last_success else initial
     return initial, last_success, start
@@ -454,18 +491,32 @@ def date_from(today, checkpoint):
 
 def save_state(checkpoint, initial, success):
     temp = checkpoint.with_suffix(".tmp")
-    temp.write_text(json.dumps({"initial": initial.isoformat(),
+    temp.write_text(json.dumps({"version": CHECKPOINT_VERSION, "initial": initial.isoformat(),
                                 "success": success.isoformat() if success else None}))
     temp.replace(checkpoint)
 
 
-def write_applications(sheet, candidates):
+def write_applications(sheet, avito, applications, today, account_name):
+    received = []
+    for application in applications:
+        title = avito.title(application.get("vacancy_id"))
+        row = application_row(application, title, today, account_name)
+        resume_id = (application.get("applicant") or {}).get("resume_id")
+        received.append((row, resume_id))
     old = sheet.read()
+    saved_cities = {str(row[3]) for row in old if row[3] and row[4]}
+    pending = [(row, resume_id) for row, resume_id in received if resume_id and not row[4] and row[3] not in saved_cities]
+    for row, resume_id in pending:
+        row[4] = avito.resume_city(resume_id)
+    if pending:
+        old = sheet.read()
+    candidates = [row for row, _ in received]
     new = reconcile(old, candidates)
     sheet.write(old, new)
     added = len(new) - len(old)
     updated = sum(left != right for left, right in zip(old, new))
-    return added, updated
+    with_city = sum(bool(row[4]) or row[3] in saved_cities for row in candidates)
+    return len(candidates), added, updated, with_city
 
 
 def sync_one(number, apply_id):
@@ -479,13 +530,11 @@ def sync_one(number, apply_id):
                         if str(entry["id"]) == apply_id), None)
     if application is None:
         raise SyncError(f"Авито не вернул отклик с этим ID для кабинета {number}")
-    title = avito.title(application.get("vacancy_id"))
     today = datetime.now(MOSCOW).date()
-    row = application_row(application, title, today, account_name)
     sheet = Sheet(spreadsheet_id, os.getenv("GOOGLE_SHEET_TAB") or DEFAULT_TAB, credentials)
-    added, updated = write_applications(sheet, [row])
-    logging.info("Кабинет %d: проверен один отклик. Добавлено строк: %d. Обновлено или очищено: %d.",
-                 number, added, updated)
+    _, added, updated, with_city = write_applications(sheet, avito, [application], today, account_name)
+    logging.info("Кабинет %d: проверен один отклик. Добавлено строк: %d. Обновлено или очищено: %d. Город найден: %d из 1.",
+                 number, added, updated, with_city)
 
 
 def sync_account(account, number, sheet, state_dir, today, check_only):
@@ -507,18 +556,16 @@ def sync_account(account, number, sheet, state_dir, today, check_only):
     if not checkpoint.exists():
         save_state(checkpoint, initial, last_success)
     avito.authenticate()
-    candidates = []
-    for application in avito.responses(start):
-        title = avito.title(application.get("vacancy_id"))
-        candidates.append(application_row(application, title, today, account_name))
-    added, updated = write_applications(sheet, candidates)
+    processed, added, updated, with_city = write_applications(sheet, avito, avito.responses(start), today, account_name)
     if avito.missing_details:
         logging.warning("Кабинет %d: Авито не вернул детали для %d откликов. Дата синхронизации сохранена без изменений.",
                         number, avito.missing_details)
+    elif avito.resume_lookup_failed:
+        logging.warning("Кабинет %d: дата синхронизации сохранена для повтора чтения локаций резюме.", number)
     else:
         save_state(checkpoint, initial, today)
-    logging.info("Кабинет %d: обработано откликов: %d. Добавлено строк: %d. Обновлено или очищено: %d.",
-                 number, len(candidates), added, updated)
+    logging.info("Кабинет %d: обработано откликов: %d. Добавлено строк: %d. Обновлено или очищено: %d. "
+                 "Город найден: %d из %d.", number, processed, added, updated, with_city, processed)
 
 
 def sync(state_dir, check_only):
