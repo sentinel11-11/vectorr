@@ -8,6 +8,7 @@ import sys
 import time
 import unicodedata
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -16,7 +17,8 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 
 
-HEADERS = ["Название объявления", "Имя контакта", "Телефон", "ID отклика", "Город", "Возраст"]
+HEADERS = ["Название объявления", "Имя контакта", "Телефон", "Айди", "Город", "Возраст", "Аккаунт Авито"]
+DEFAULT_TAB = "Отклики"
 MOSCOW = ZoneInfo("Europe/Moscow")
 AVITO = "https://api.avito.ru"
 
@@ -191,7 +193,7 @@ def stated_age(value):
     return int(match[1]) if match and 0 < int(match[1]) <= 120 else ""
 
 
-def application_row(application, title, today):
+def application_row(application, title, today, account_name):
     applicant = (application.get("applicant") or {}).get("data") or {}
     enriched = application.get("enriched_properties") or {}
     full_name = applicant.get("full_name") or {}
@@ -215,7 +217,7 @@ def application_row(application, title, today):
            or stated_age(by_label.get("возраст"))
            or years(applicant.get("birthday") or by_variable.get("job_birthdate")
                     or by_label.get("дата рождения"), today))
-    return [title, name, "+" + phone if phone else "", str(application["id"]), city, age]
+    return [title, name, "+" + phone if phone else "", str(application["id"]), city, age, account_name]
 
 
 def merge_blanks(old, new):
@@ -239,8 +241,8 @@ def reconcile(existing, incoming):
         key = contact_key(row[1], row[2])
         match = by_contact.get(key)
         if match is not None and match != own:
-            # Merge only candidate fields, keeping the original vacancy and application ID.
-            merged = merge_blanks(rows[match], ["", row[1], row[2], "", row[4], row[5]])
+            # Keep the original vacancy, application ID, and source account.
+            merged = merge_blanks(rows[match], ["", row[1], row[2], "", row[4], row[5], ""])
             rows[match] = merged
             if own is not None:
                 rows[own] = [""] * len(HEADERS)
@@ -268,6 +270,11 @@ def cell_data(row):
     return {"values": values}
 
 
+def normalized_headers(headers):
+    aliases = {"ID отклика": "Айди", "Название аккаунта": "Аккаунт Авито"}
+    return [aliases.get(value, value) for value in headers]
+
+
 class Sheet:
     def __init__(self, spreadsheet_id, tab, credentials_file):
         scopes = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -282,42 +289,73 @@ class Sheet:
         return request(self.session, "Google Таблицы batchUpdate", "POST",
                        self.base + ":batchUpdate", json={"requests": updates})
 
-    def read(self, create=True):
-        metadata = request(self.session, "Google Таблицы, список листов", "GET", self.base,
-                           params={"fields": "sheets(properties(sheetId,title,gridProperties(rowCount)))"},
-                           retry_read=True)
-        for sheet in metadata.get("sheets", []):
-            properties = sheet["properties"]
-            if properties["title"] == self.tab:
-                self.sheet_id = properties["sheetId"]
-                self.grid_rows = properties["gridProperties"]["rowCount"]
-                break
-        if self.sheet_id is None:
-            if not create:
-                return []
-            result = self.batch([{"addSheet": {"properties": {
-                "title": self.tab, "gridProperties": {"frozenRowCount": 1, "columnCount": 6},
-            }}}])
-            properties = result["replies"][0]["addSheet"]["properties"]
-            self.sheet_id = properties["sheetId"]
-            self.grid_rows = properties["gridProperties"]["rowCount"]
-        escaped = self.tab.replace("'", "''")
-        address = requests.utils.quote(f"'{escaped}'!A:F", safe="")
+    def values(self, properties, *, header_only=False):
+        escaped = properties["title"].replace("'", "''")
+        columns = min(len(HEADERS), properties["gridProperties"]["columnCount"])
+        last_column = chr(ord("A") + columns - 1)
+        name = f"A1:{last_column}1" if header_only else f"A:{last_column}"
+        address = requests.utils.quote(f"'{escaped}'!{name}", safe="")
         result = request(self.session, "Google Таблицы, чтение строк", "GET",
                          f"{self.base}/values/{address}", retry_read=True,
                          params={"valueRenderOption": "UNFORMATTED_VALUE"})
-        values = result.get("values", [])
-        if not values:
-            if create:
-                self.batch([self.write_rows(0, [HEADERS])])
-            return []
-        if values[0] != HEADERS:
-            raise SyncError("Заголовки листа Google Таблиц не совпадают с ожидаемыми")
-        return [row + [""] * (len(HEADERS) - len(row)) for row in values[1:]]
+        return result.get("values", [])
 
-    def write_rows(self, index, rows):
+    def read(self, create=True):
+        metadata = request(self.session, "Google Таблицы, список листов", "GET", self.base,
+                           params={"fields": "sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))"},
+                           retry_read=True)
+        sheets = [sheet["properties"] for sheet in metadata.get("sheets", [])
+                  if "gridProperties" in sheet["properties"]]
+        properties = next((sheet for sheet in sheets if sheet["title"] == self.tab), None)
+        if properties is None and self.tab == DEFAULT_TAB:
+            matches = []
+            for sheet in sheets:
+                values = self.values(sheet, header_only=True)
+                if values and normalized_headers(values[0]) in (HEADERS, HEADERS[:-1], HEADERS[1:]):
+                    matches.append(sheet)
+            if len(matches) > 1:
+                raise SyncError("Найдено несколько листов откликов. Укажите GOOGLE_SHEET_TAB.")
+            if matches:
+                properties = matches[0]
+        if properties is None:
+            if not create:
+                return []
+            result = self.batch([{"addSheet": {"properties": {
+                "title": self.tab, "gridProperties": {"frozenRowCount": 1, "columnCount": len(HEADERS)},
+            }}}])
+            properties = result["replies"][0]["addSheet"]["properties"]
+        self.sheet_id = properties["sheetId"]
+        grid = properties["gridProperties"]
+        self.grid_rows = grid["rowCount"]
+        values = self.values(properties)
+        header = normalized_headers(values[0]) if values else []
+        rows = values[1:]
+        updates = []
+        if header == HEADERS[1:]:
+            updates.append({"insertDimension": {"range": {
+                "sheetId": self.sheet_id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 1,
+            }}})
+            updates.append(self.write_rows(0, [[HEADERS[0]]]))
+            rows = [["", *row[:len(header)]] for row in rows]
+        elif not header or header == HEADERS[:-1]:
+            if any(len(row) >= len(HEADERS) and row[len(HEADERS) - 1] != "" for row in rows):
+                raise SyncError("Столбец для аккаунта Авито уже содержит данные")
+            missing = len(HEADERS) - grid["columnCount"]
+            if missing > 0:
+                updates.append({"appendDimension": {
+                    "sheetId": self.sheet_id, "dimension": "COLUMNS", "length": missing,
+                }})
+            start = len(header)
+            updates.append(self.write_rows(0, [HEADERS[start:]], column=start))
+        elif header != HEADERS:
+            raise SyncError("Заголовки листа Google Таблиц не совпадают с ожидаемыми")
+        if create and updates:
+            self.batch(updates)
+        return [row + [""] * (len(HEADERS) - len(row)) for row in rows]
+
+    def write_rows(self, index, rows, *, column=0):
         return {"updateCells": {
-            "start": {"sheetId": self.sheet_id, "rowIndex": index, "columnIndex": 0},
+            "start": {"sheetId": self.sheet_id, "rowIndex": index, "columnIndex": column},
             "rows": [cell_data(row) for row in rows],
             "fields": "userEnteredValue",
         }}
@@ -346,20 +384,27 @@ class Sheet:
         self.batch(updates)
 
 
+def required_setting(name):
+    value = os.getenv(name)
+    if not value:
+        raise SyncError(f"Укажите {name} в настройках")
+    return value
+
+
 def configuration():
-    settings = {}
-    for name in ("AVITO_CLIENT_ID", "AVITO_CLIENT_SECRET", "GOOGLE_SPREADSHEET_ID"):
-        value = os.getenv(name)
-        if not value:
-            raise SyncError(f"Укажите {name} в настройках")
-        settings[name] = value
+    accounts = [(required_setting("AVITO_CLIENT_ID"), required_setting("AVITO_CLIENT_SECRET"),
+                 clean(os.getenv("AVITO_ACCOUNT_NAME")) or "Кабинет 1")]
+    if os.getenv("AVITO_CLIENT_ID_2") or os.getenv("AVITO_CLIENT_SECRET_2"):
+        accounts.append((required_setting("AVITO_CLIENT_ID_2"), required_setting("AVITO_CLIENT_SECRET_2"),
+                         clean(os.getenv("AVITO_ACCOUNT_NAME_2")) or "Кабинет 2"))
+        if accounts[0][0] == accounts[1][0]:
+            raise SyncError("Для второго кабинета нужен отдельный AVITO_CLIENT_ID_2")
     credentials = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
     if not credentials and os.getenv("CREDENTIALS_DIRECTORY"):
         credentials = str(Path(os.environ["CREDENTIALS_DIRECTORY"]) / "google.json")
     if not credentials:
         raise SyncError("Укажите GOOGLE_APPLICATION_CREDENTIALS")
-    settings["credentials"] = credentials
-    return settings
+    return accounts, required_setting("GOOGLE_SPREADSHEET_ID"), credentials
 
 
 def date_from(today, checkpoint):
@@ -386,37 +431,62 @@ def save_state(checkpoint, initial, success):
     temp.replace(checkpoint)
 
 
-def sync(state_dir, check_only):
-    settings = configuration()
-    today = datetime.now(MOSCOW).date()
-    checkpoint = state_dir / "checkpoint.json"
-    initial, last_success, start = date_from(today, checkpoint)
-    if not check_only and not checkpoint.exists():
-        save_state(checkpoint, initial, last_success)
-    avito = Avito(settings["AVITO_CLIENT_ID"], settings["AVITO_CLIENT_SECRET"])
-    avito.authenticate()
-    sheet = Sheet(settings["GOOGLE_SPREADSHEET_ID"], os.getenv("GOOGLE_SHEET_TAB", "Отклики"),
-                  settings["credentials"])
+def sync_account(account, number, sheet, state_dir, today, check_only):
+    client_id, client_secret, account_name = account
+    avito = Avito(client_id, client_secret)
     if check_only:
+        avito.authenticate()
         items(avito.call("GET", "/job/v1/applications/get_ids",
                          params={"updatedAtFrom": today.isoformat()}), "applies")
-        sheet.read(create=False)
-        logging.info("Авито: чтение откликов доступно. Google Таблицы: чтение доступно.")
+        logging.info("Кабинет %d: чтение откликов доступно.", number)
         return
-    old = sheet.read()
+
+    account_id = sha256(client_id.encode()).hexdigest()
+    checkpoint = state_dir / f"checkpoint-{account_id}.json"
+    legacy = state_dir / "checkpoint.json"
+    if number == 1 and not checkpoint.exists() and legacy.exists():
+        legacy.replace(checkpoint)
+    initial, last_success, start = date_from(today, checkpoint)
+    if not checkpoint.exists():
+        save_state(checkpoint, initial, last_success)
+    avito.authenticate()
     candidates = []
     for application in avito.responses(start):
-        candidates.append(application_row(application, avito.title(application.get("vacancy_id")), today))
+        title = avito.title(application.get("vacancy_id"))
+        candidates.append(application_row(application, title, today, account_name))
+    old = sheet.read()
     new = reconcile(old, candidates)
     sheet.write(old, new)
     if avito.missing_details:
-        logging.warning("Авито не вернул детали для %d откликов. Дата синхронизации сохранена без изменений.",
-                        avito.missing_details)
+        logging.warning("Кабинет %d: Авито не вернул детали для %d откликов. Дата синхронизации сохранена без изменений.",
+                        number, avito.missing_details)
     else:
         save_state(checkpoint, initial, today)
-    logging.info("Обработано откликов: %d. Добавлено строк: %d. Обновлено или очищено: %d.",
-                 len(candidates), sum(bool(row[3]) for row in new[len(old):]),
+    logging.info("Кабинет %d: обработано откликов: %d. Добавлено строк: %d. Обновлено или очищено: %d.",
+                 number, len(candidates), sum(bool(row[3]) for row in new[len(old):]),
                  sum(left != right for left, right in zip(old, new)))
+
+
+def sync(state_dir, check_only):
+    accounts, spreadsheet_id, credentials = configuration()
+    today = datetime.now(MOSCOW).date()
+    sheet = Sheet(spreadsheet_id, os.getenv("GOOGLE_SHEET_TAB") or DEFAULT_TAB, credentials)
+    if check_only:
+        sheet.read(create=False)
+        logging.info("Google Таблицы: чтение доступно.")
+    failures = 0
+    for number, account in enumerate(accounts, 1):
+        try:
+            sync_account(account, number, sheet, state_dir, today, check_only)
+        except SyncError as error:
+            logging.error("Кабинет %d: %s", number, error)
+            failures += 1
+        except Exception as error:
+            # Third-party errors can embed request or credential details.
+            logging.error("Кабинет %d: ошибка %s", number, type(error).__name__)
+            failures += 1
+    if failures:
+        raise SyncError(f"Кабинетов с ошибками: {failures} из {len(accounts)}.")
 
 
 def main():
