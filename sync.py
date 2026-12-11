@@ -17,7 +17,11 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 
 
-HEADERS = ["Название объявления", "Имя контакта", "Телефон", "Айди", "Город", "Возраст", "Аккаунт Авито"]
+TITLE, NAME, PHONE, APPLY_ID = "Название объявления", "Имя контакта", "Телефон", "Айди"
+CITY, AGE, ACCOUNT, APPLIED_AT = "Город", "Возраст", "Аккаунт Авито", "Дата отклика"
+HEADERS = [TITLE, NAME, PHONE, APPLY_ID, CITY, AGE, ACCOUNT, APPLIED_AT]
+DEFAULT_HEADERS = [NAME, PHONE, CITY, AGE, TITLE, APPLY_ID, ACCOUNT, APPLIED_AT]
+CORE_HEADERS = {NAME, PHONE, CITY, AGE, APPLY_ID}
 DEFAULT_TAB = "Отклики"
 MOSCOW = ZoneInfo("Europe/Moscow")
 AVITO = "https://api.avito.ru"
@@ -109,13 +113,16 @@ class Avito:
             page = items(self.call("GET", "/job/v1/applications/get_ids", params=params), "applies")
             if not page:
                 return
-            ids = list(dict.fromkeys(str(entry["id"]) for entry in page))
-            for batch in groups(ids, 100):
+            created_times = {str(entry["id"]): entry.get("created_at") for entry in page}
+            for batch in groups(list(created_times), 100):
                 details = items(self.call("POST", "/job/v1/applications/get_by_ids",
                                           json={"ids": batch}), "applies")
                 missing = set(batch) - {str(entry["id"]) for entry in details}
                 self.missing_details += len(missing)
-                yield from details
+                for detail in details:
+                    if not detail.get("created_at"):
+                        detail["created_at"] = created_times.get(str(detail["id"]))
+                    yield detail
             cursor = str(page[-1]["id"])
             if cursor in seen_cursors:
                 raise SyncError("Авито вернул повторяющийся курсор")
@@ -193,6 +200,16 @@ def stated_age(value):
     return int(match[1]) if match and 0 < int(match[1]) <= 120 else ""
 
 
+def moscow_timestamp(value):
+    try:
+        timestamp = datetime.fromisoformat(clean(value))
+    except ValueError:
+        return ""
+    if timestamp.tzinfo is None:
+        return ""
+    return timestamp.astimezone(MOSCOW).strftime("%Y-%m-%d %H:%M")
+
+
 def application_row(application, title, today, account_name):
     applicant = (application.get("applicant") or {}).get("data") or {}
     enriched = application.get("enriched_properties") or {}
@@ -217,7 +234,8 @@ def application_row(application, title, today, account_name):
            or stated_age(by_label.get("возраст"))
            or years(applicant.get("birthday") or by_variable.get("job_birthdate")
                     or by_label.get("дата рождения"), today))
-    return [title, name, "+" + phone if phone else "", str(application["id"]), city, age, account_name]
+    return [title, name, "+" + phone if phone else "", str(application["id"]), city, age,
+            account_name, moscow_timestamp(application.get("created_at"))]
 
 
 def merge_blanks(old, new):
@@ -241,8 +259,8 @@ def reconcile(existing, incoming):
         key = contact_key(row[1], row[2])
         match = by_contact.get(key)
         if match is not None and match != own:
-            # Keep the original vacancy, application ID, and source account.
-            merged = merge_blanks(rows[match], ["", row[1], row[2], "", row[4], row[5], ""])
+            # Keep the original vacancy, application ID, source account, and timestamp.
+            merged = merge_blanks(rows[match], ["", row[1], row[2], "", row[4], row[5], "", ""])
             rows[match] = merged
             if own is not None:
                 rows[own] = [""] * len(HEADERS)
@@ -271,8 +289,13 @@ def cell_data(row):
 
 
 def normalized_headers(headers):
-    aliases = {"ID отклика": "Айди", "Название аккаунта": "Аккаунт Авито"}
-    return [aliases.get(value, value) for value in headers]
+    aliases = {"ID отклика": APPLY_ID, "Название аккаунта": ACCOUNT}
+    return [aliases.get(value, value) for value in map(clean, headers)]
+
+
+def valid_headers(headers):
+    unique = set(headers)
+    return len(unique) == len(headers) and CORE_HEADERS <= unique <= set(HEADERS)
 
 
 class Sheet:
@@ -284,6 +307,7 @@ class Sheet:
         self.tab = tab
         self.sheet_id = None
         self.grid_rows = None
+        self.column_order = []
 
     def batch(self, updates):
         return request(self.session, "Google Таблицы batchUpdate", "POST",
@@ -311,7 +335,7 @@ class Sheet:
             matches = []
             for sheet in sheets:
                 values = self.values(sheet, header_only=True)
-                if values and normalized_headers(values[0]) in (HEADERS, HEADERS[:-1], HEADERS[1:]):
+                if values and valid_headers(normalized_headers(values[0])):
                     matches.append(sheet)
             if len(matches) > 1:
                 raise SyncError("Найдено несколько листов откликов. Укажите GOOGLE_SHEET_TAB.")
@@ -330,28 +354,29 @@ class Sheet:
         values = self.values(properties)
         header = normalized_headers(values[0]) if values else []
         rows = values[1:]
-        updates = []
-        if header == HEADERS[1:]:
-            updates.append({"insertDimension": {"range": {
-                "sheetId": self.sheet_id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 1,
-            }}})
-            updates.append(self.write_rows(0, [[HEADERS[0]]]))
-            rows = [["", *row[:len(header)]] for row in rows]
-        elif not header or header == HEADERS[:-1]:
-            if any(len(row) >= len(HEADERS) and row[len(HEADERS) - 1] != "" for row in rows):
-                raise SyncError("Столбец для аккаунта Авито уже содержит данные")
-            missing = len(HEADERS) - grid["columnCount"]
-            if missing > 0:
-                updates.append({"appendDimension": {
-                    "sheetId": self.sheet_id, "dimension": "COLUMNS", "length": missing,
-                }})
-            start = len(header)
-            updates.append(self.write_rows(0, [HEADERS[start:]], column=start))
-        elif header != HEADERS:
+        if header and not valid_headers(header):
             raise SyncError("Заголовки листа Google Таблиц не совпадают с ожидаемыми")
-        if create and updates:
-            self.batch(updates)
-        return [row + [""] * (len(HEADERS) - len(row)) for row in rows]
+        additional_headers = [name for name in DEFAULT_HEADERS if name not in header]
+        if additional_headers:
+            if any(any(value != "" for value in row[len(header):]) for row in rows):
+                raise SyncError("В столбцах без заголовков уже есть данные")
+            updates = []
+            extra_columns = len(HEADERS) - grid["columnCount"]
+            if extra_columns > 0:
+                updates.append({"appendDimension": {
+                    "sheetId": self.sheet_id, "dimension": "COLUMNS", "length": extra_columns,
+                }})
+            updates.append(self.write_rows(0, [additional_headers], column=len(header)))
+            if create:
+                self.batch(updates)
+        self.column_order = [HEADERS.index(name) for name in header + additional_headers]
+        result = []
+        for values in rows:
+            row = [""] * len(HEADERS)
+            for index, value in zip(self.column_order, values):
+                row[index] = value
+            result.append(row)
+        return result
 
     def write_rows(self, index, rows, *, column=0):
         return {"updateCells": {
@@ -361,7 +386,7 @@ class Sheet:
         }}
 
     def write(self, old, new):
-        changed = [(i, row) for i, row in enumerate(new)
+        changed = [(i, [row[index] for index in self.column_order]) for i, row in enumerate(new)
                    if i >= len(old) or old[i] != row]
         if not changed:
             return
