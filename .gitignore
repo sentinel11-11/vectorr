@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+state/
+.env
+sync.env
+google.json
+service-account*.json

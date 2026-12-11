@@ -1,0 +1,27 @@
+[Unit]
+Description=Avito Job applications to Google Sheets
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=avito-sheets
+StateDirectoryMode=0700
+EnvironmentFile=/etc/avito-sheets/sync.env
+LoadCredential=google.json:/etc/avito-sheets/google.json
+WorkingDirectory=/opt/avito-sheets
+ExecStart=/opt/avito-sheets/venv/bin/python /opt/avito-sheets/sync.py
+TimeoutStartSec=45min
+CPUQuota=20%
+Nice=10
+MemoryHigh=96M
+MemoryMax=160M
+TasksMax=16
+IOWeight=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+SocketBindDeny=any

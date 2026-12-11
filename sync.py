@@ -1,0 +1,446 @@
+"""Synchronize incoming Avito Job applications into one Google Sheets tab."""
+import fcntl
+import json
+import logging
+import os
+import re
+import sys
+import time
+import unicodedata
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import requests
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2.service_account import Credentials
+
+
+HEADERS = ["Название объявления", "Имя контакта", "Телефон", "ID отклика", "Город", "Возраст"]
+MOSCOW = ZoneInfo("Europe/Moscow")
+AVITO = "https://api.avito.ru"
+
+
+class SyncError(Exception):
+    pass
+
+
+class HttpError(SyncError):
+    def __init__(self, operation, status):
+        self.status = status
+        super().__init__(f"{operation}: HTTP {status}")
+
+
+def request(session, operation, method, url, *, retry_read=False, **kwargs):
+    # Writes to Sheets are retried by restarting from a fresh read of the tab.
+    attempts = 4 if retry_read else 1
+    for attempt in range(attempts):
+        try:
+            response = session.request(method, url, timeout=(10, 40), **kwargs)
+        except requests.RequestException:
+            if attempt == attempts - 1:
+                raise SyncError(f"{operation}: ошибка соединения") from None
+        else:
+            if response.ok:
+                try:
+                    return response.json()
+                except ValueError:
+                    raise SyncError(f"{operation}: ответ не в формате JSON") from None
+            if response.status_code not in (429, 500, 502, 503, 504) or attempt == attempts - 1:
+                raise HttpError(operation, response.status_code)
+            delay = response.headers.get("Retry-After", "")
+            if delay.isdecimal():
+                time.sleep(min(int(delay), 120))
+                continue
+        time.sleep(2 ** attempt)
+
+
+def items(payload, field):
+    if not isinstance(payload, dict) or not isinstance(payload.get(field), list):
+        raise SyncError(f"В ответе API отсутствует массив {field}")
+    return payload[field]
+
+
+def groups(values, size):
+    for start in range(0, len(values), size):
+        yield values[start:start + size]
+
+
+class Avito:
+    def __init__(self, client_id, client_secret):
+        self.session = requests.Session()
+        self.token_data = {
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": client_secret,
+        }
+        self.titles = {}
+        self.listed_titles = None
+        self.last_request = 0
+        self.missing_details = 0
+
+    def authenticate(self):
+        token = request(self.session, "Авито /token", "POST", AVITO + "/token",
+                        data=self.token_data, retry_read=True)["access_token"]
+        self.session.headers["Authorization"] = f"Bearer {token}"
+
+    def call(self, method, path, **kwargs):
+        time.sleep(max(0, self.last_request + 0.15 - time.monotonic()))
+        self.last_request = time.monotonic()
+        try:
+            return request(self.session, f"Авито {path}", method, AVITO + path,
+                           retry_read=True, **kwargs)
+        except HttpError as error:
+            if error.status != 401:
+                raise
+            self.authenticate()
+            return request(self.session, f"Авито {path}", method, AVITO + path,
+                           retry_read=True, **kwargs)
+
+    def responses(self, start):
+        cursor = ""
+        seen_cursors = set()
+        while True:
+            params = {"updatedAtFrom": start.isoformat()}
+            if cursor:
+                params["cursor"] = cursor
+            page = items(self.call("GET", "/job/v1/applications/get_ids", params=params), "applies")
+            if not page:
+                return
+            ids = list(dict.fromkeys(str(entry["id"]) for entry in page))
+            for batch in groups(ids, 100):
+                details = items(self.call("POST", "/job/v1/applications/get_by_ids",
+                                          json={"ids": batch}), "applies")
+                missing = set(batch) - {str(entry["id"]) for entry in details}
+                self.missing_details += len(missing)
+                yield from details
+            cursor = str(page[-1]["id"])
+            if cursor in seen_cursors:
+                raise SyncError("Авито вернул повторяющийся курсор")
+            seen_cursors.add(cursor)
+
+    def title(self, vacancy_id):
+        if not str(vacancy_id).isdecimal():
+            return ""
+        if vacancy_id not in self.titles:
+            try:
+                payload = self.call("GET", f"/job/v2/vacancies/{vacancy_id}",
+                                    params={"fields": "title"})
+                self.titles[vacancy_id] = clean(payload.get("title"))
+            except HttpError as error:
+                if error.status not in (403, 404, 410):
+                    raise
+                self.titles[vacancy_id] = self.listed_title(vacancy_id)
+        return self.titles[vacancy_id]
+
+    def listed_title(self, vacancy_id):
+        if self.listed_titles is None:
+            self.listed_titles = {}
+            page_number = 1
+            while True:
+                try:
+                    payload = self.call("GET", "/core/v1/items", params={
+                        "category": 111, "status": "active,removed,old,blocked,rejected",
+                        "page": page_number, "per_page": 50,
+                    })
+                except HttpError as error:
+                    if error.status not in (403, 404):
+                        raise
+                    break
+                page = items(payload, "resources")
+                self.listed_titles.update((str(item["id"]), clean(item.get("title"))) for item in page)
+                if len(page) < 50:
+                    break
+                page_number += 1
+        return self.listed_titles.get(str(vacancy_id), "")
+
+
+def clean(value):
+    return " ".join(str(value).split()) if value is not None else ""
+
+
+def phone_key(value):
+    digits = re.sub(r"[^0-9]", "", clean(value))
+    if len(digits) == 10:
+        return "7" + digits
+    if len(digits) == 11 and digits.startswith("8"):
+        return "7" + digits[1:]
+    return digits if 7 <= len(digits) <= 15 else ""
+
+
+def contact_key(name, phone):
+    name = unicodedata.normalize("NFKC", clean(name)).casefold().replace("ё", "е")
+    phone = phone_key(phone)
+    return (name, phone) if name and phone else None
+
+
+def years(value, today):
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            birthday = datetime.strptime(clean(value), fmt).date()
+        except ValueError:
+            continue
+        age = today.year - birthday.year - ((today.month, today.day) < (birthday.month, birthday.day))
+        if 0 < age <= 120:
+            return age
+    return ""
+
+
+def stated_age(value):
+    match = re.fullmatch(r"(\d{1,3})(?:\s*(?:год|года|лет))?", clean(value).lower())
+    return int(match[1]) if match and 0 < int(match[1]) <= 120 else ""
+
+
+def application_row(application, title, today):
+    applicant = (application.get("applicant") or {}).get("data") or {}
+    enriched = application.get("enriched_properties") or {}
+    full_name = applicant.get("full_name") or {}
+    answers = (application.get("prevalidation") or {}).get("summary") or []
+    by_variable = {item.get("variable"): item.get("value") for item in answers if item}
+    by_label = {clean(item.get("label")).casefold(): item.get("value") for item in answers if item}
+
+    structured_name = " ".join(clean(full_name.get(field))
+                               for field in ("last_name", "first_name", "patronymic")).strip()
+    name = (clean((enriched.get("full_name") or {}).get("value")) or structured_name
+            or clean(by_variable.get("job_fio") or by_label.get("фио"))
+            or clean(applicant.get("name")))
+
+    phones = (application.get("contacts") or {}).get("phones") or []
+    values = [(enriched.get("phone") or {}).get("value")]
+    values.extend(item.get("value") for item in phones if item)
+    values.append(by_variable.get("job_phone") or by_label.get("телефон"))
+    phone = next(filter(None, map(phone_key, values)), "")
+    city = clean(by_variable.get("job_city") or by_label.get("город"))
+    age = (stated_age((enriched.get("age") or {}).get("value"))
+           or stated_age(by_label.get("возраст"))
+           or years(applicant.get("birthday") or by_variable.get("job_birthdate")
+                    or by_label.get("дата рождения"), today))
+    return [title, name, "+" + phone if phone else "", str(application["id"]), city, age]
+
+
+def merge_blanks(old, new):
+    return [left if left != "" else right for left, right in zip(old, new)]
+
+
+def reconcile(existing, incoming):
+    """Keep the saved application when a second application matches its contact."""
+    rows = [row.copy() for row in existing]
+    by_id = {str(row[3]): i for i, row in enumerate(rows) if row[3]}
+    by_contact = {}
+    for i, row in enumerate(rows):
+        key = contact_key(row[1], row[2])
+        if key:
+            by_contact.setdefault(key, i)
+
+    for candidate in incoming:
+        apply_id = candidate[3]
+        own = by_id.get(apply_id)
+        row = merge_blanks(rows[own], candidate) if own is not None else candidate
+        key = contact_key(row[1], row[2])
+        match = by_contact.get(key)
+        if match is not None and match != own:
+            # Merge only candidate fields, keeping the original vacancy and application ID.
+            merged = merge_blanks(rows[match], ["", row[1], row[2], "", row[4], row[5]])
+            rows[match] = merged
+            if own is not None:
+                rows[own] = [""] * len(HEADERS)
+                del by_id[apply_id]
+            continue
+        if own is None:
+            own = len(rows)
+            by_id[apply_id] = own
+            rows.append(row)
+        else:
+            rows[own] = row
+        if key:
+            by_contact[key] = own
+    return rows[:len(existing)] + [row for row in rows[len(existing):] if row[3]]
+
+
+def cell_data(row):
+    values = []
+    for value in row:
+        if value == "":
+            values.append({})
+            continue
+        value_type = "numberValue" if isinstance(value, int) else "stringValue"
+        values.append({"userEnteredValue": {value_type: value}})
+    return {"values": values}
+
+
+class Sheet:
+    def __init__(self, spreadsheet_id, tab, credentials_file):
+        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        creds = Credentials.from_service_account_file(credentials_file, scopes=scopes)
+        self.session = AuthorizedSession(creds)
+        self.base = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}"
+        self.tab = tab
+        self.sheet_id = None
+        self.grid_rows = None
+
+    def batch(self, updates):
+        return request(self.session, "Google Таблицы batchUpdate", "POST",
+                       self.base + ":batchUpdate", json={"requests": updates})
+
+    def read(self, create=True):
+        metadata = request(self.session, "Google Таблицы, список листов", "GET", self.base,
+                           params={"fields": "sheets(properties(sheetId,title,gridProperties(rowCount)))"},
+                           retry_read=True)
+        for sheet in metadata.get("sheets", []):
+            properties = sheet["properties"]
+            if properties["title"] == self.tab:
+                self.sheet_id = properties["sheetId"]
+                self.grid_rows = properties["gridProperties"]["rowCount"]
+                break
+        if self.sheet_id is None:
+            if not create:
+                return []
+            result = self.batch([{"addSheet": {"properties": {
+                "title": self.tab, "gridProperties": {"frozenRowCount": 1, "columnCount": 6},
+            }}}])
+            properties = result["replies"][0]["addSheet"]["properties"]
+            self.sheet_id = properties["sheetId"]
+            self.grid_rows = properties["gridProperties"]["rowCount"]
+        escaped = self.tab.replace("'", "''")
+        address = requests.utils.quote(f"'{escaped}'!A:F", safe="")
+        result = request(self.session, "Google Таблицы, чтение строк", "GET",
+                         f"{self.base}/values/{address}", retry_read=True,
+                         params={"valueRenderOption": "UNFORMATTED_VALUE"})
+        values = result.get("values", [])
+        if not values:
+            if create:
+                self.batch([self.write_rows(0, [HEADERS])])
+            return []
+        if values[0] != HEADERS:
+            raise SyncError("Заголовки листа Google Таблиц не совпадают с ожидаемыми")
+        return [row + [""] * (len(HEADERS) - len(row)) for row in values[1:]]
+
+    def write_rows(self, index, rows):
+        return {"updateCells": {
+            "start": {"sheetId": self.sheet_id, "rowIndex": index, "columnIndex": 0},
+            "rows": [cell_data(row) for row in rows],
+            "fields": "userEnteredValue",
+        }}
+
+    def write(self, old, new):
+        changed = [(i, row) for i, row in enumerate(new)
+                   if i >= len(old) or old[i] != row]
+        if not changed:
+            return
+        # Resize and write in the same API call. Rows stay in place when a duplicate is cleared.
+        updates = []
+        required = len(new) + 1
+        if required > self.grid_rows:
+            updates.append({"appendDimension": {
+                "sheetId": self.sheet_id, "dimension": "ROWS", "length": required - self.grid_rows,
+            }})
+        start, first = changed[0]
+        run = [first]
+        for i, row in changed[1:]:
+            if i != start + len(run):
+                updates.append(self.write_rows(start + 1, run))
+                start, run = i, []
+            run.append(row)
+        updates.append(self.write_rows(start + 1, run))
+        # Keep duplicate resolution and the corresponding row updates atomic.
+        self.batch(updates)
+
+
+def configuration():
+    settings = {}
+    for name in ("AVITO_CLIENT_ID", "AVITO_CLIENT_SECRET", "GOOGLE_SPREADSHEET_ID"):
+        value = os.getenv(name)
+        if not value:
+            raise SyncError(f"Укажите {name} в настройках")
+        settings[name] = value
+    credentials = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+    if not credentials and os.getenv("CREDENTIALS_DIRECTORY"):
+        credentials = str(Path(os.environ["CREDENTIALS_DIRECTORY"]) / "google.json")
+    if not credentials:
+        raise SyncError("Укажите GOOGLE_APPLICATION_CREDENTIALS")
+    settings["credentials"] = credentials
+    return settings
+
+
+def date_from(today, checkpoint):
+    configured = os.getenv("AVITO_SYNC_FROM", "")
+    try:
+        # Keep the effective starting date stable even if the first attempt fails.
+        state = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
+        initial = date.fromisoformat(configured or state.get("initial") or today.isoformat())
+        last_success = date.fromisoformat(state["success"]) if state.get("success") else None
+    except (ValueError, KeyError, TypeError):
+        raise SyncError("Проверьте AVITO_SYNC_FROM и файл состояния. Формат даты YYYY-MM-DD.") from None
+    if initial > today:
+        raise SyncError("Дата AVITO_SYNC_FROM находится в будущем")
+    if state.get("initial") != initial.isoformat():
+        last_success = None
+    start = max(initial, last_success - timedelta(days=1)) if last_success else initial
+    return initial, last_success, start
+
+
+def save_state(checkpoint, initial, success):
+    temp = checkpoint.with_suffix(".tmp")
+    temp.write_text(json.dumps({"initial": initial.isoformat(),
+                                "success": success.isoformat() if success else None}))
+    temp.replace(checkpoint)
+
+
+def sync(state_dir, check_only):
+    settings = configuration()
+    today = datetime.now(MOSCOW).date()
+    checkpoint = state_dir / "checkpoint.json"
+    initial, last_success, start = date_from(today, checkpoint)
+    if not check_only and not checkpoint.exists():
+        save_state(checkpoint, initial, last_success)
+    avito = Avito(settings["AVITO_CLIENT_ID"], settings["AVITO_CLIENT_SECRET"])
+    avito.authenticate()
+    sheet = Sheet(settings["GOOGLE_SPREADSHEET_ID"], os.getenv("GOOGLE_SHEET_TAB", "Отклики"),
+                  settings["credentials"])
+    if check_only:
+        items(avito.call("GET", "/job/v1/applications/get_ids",
+                         params={"updatedAtFrom": today.isoformat()}), "applies")
+        sheet.read(create=False)
+        logging.info("Авито: чтение откликов доступно. Google Таблицы: чтение доступно.")
+        return
+    old = sheet.read()
+    candidates = []
+    for application in avito.responses(start):
+        candidates.append(application_row(application, avito.title(application.get("vacancy_id")), today))
+    new = reconcile(old, candidates)
+    sheet.write(old, new)
+    if avito.missing_details:
+        logging.warning("Авито не вернул детали для %d откликов. Дата синхронизации сохранена без изменений.",
+                        avito.missing_details)
+    else:
+        save_state(checkpoint, initial, today)
+    logging.info("Обработано откликов: %d. Добавлено строк: %d. Обновлено или очищено: %d.",
+                 len(candidates), sum(bool(row[3]) for row in new[len(old):]),
+                 sum(left != right for left, right in zip(old, new)))
+
+
+def main():
+    if sys.argv[1:] not in ([], ["--check"]):
+        raise SyncError("Использование: sync.py [--check]")
+    state_dir = Path(os.getenv("STATE_DIRECTORY", "./state"))
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state_dir / "sync.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logging.info("Синхронизация уже запущена.")
+            return
+        sync(state_dir, bool(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        main()
+    except SyncError as error:
+        logging.error("%s", error)
+        sys.exit(1)
+    except Exception as error:
+        # Third-party errors can embed request or credential details.
+        logging.error("Синхронизация остановлена. Тип ошибки: %s", type(error).__name__)
+        sys.exit(1)
