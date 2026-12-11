@@ -17,6 +17,7 @@ install -d -m 0700 /etc/avito-sheets
 python3 -m venv /opt/avito-sheets/venv
 /opt/avito-sheets/venv/bin/pip install -r requirements.txt
 install -m 0644 sync.py /opt/avito-sheets/
+install -D -m 0755 avito-sheets-test /usr/local/bin/avito-sheets-test
 install -m 0644 avito-sheets.{service,timer} /etc/systemd/system/
 if [[ ! -e /etc/avito-sheets/sync.env ]]; then
     install -m 0600 sync.env.example /etc/avito-sheets/sync.env

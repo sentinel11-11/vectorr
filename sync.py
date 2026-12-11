@@ -1,4 +1,5 @@
 """Synchronize incoming Avito Job applications into one Google Sheets tab."""
+import argparse
 import fcntl
 import json
 import logging
@@ -103,6 +104,9 @@ class Avito:
             return request(self.session, f"Авито {path}", method, AVITO + path,
                            retry_read=True, **kwargs)
 
+    def details(self, ids):
+        return items(self.call("POST", "/job/v1/applications/get_by_ids", json={"ids": ids}), "applies")
+
     def responses(self, start):
         cursor = ""
         seen_cursors = set()
@@ -115,8 +119,7 @@ class Avito:
                 return
             created_times = {str(entry["id"]): entry.get("created_at") for entry in page}
             for batch in groups(list(created_times), 100):
-                details = items(self.call("POST", "/job/v1/applications/get_by_ids",
-                                          json={"ids": batch}), "applies")
+                details = self.details(batch)
                 missing = set(batch) - {str(entry["id"]) for entry in details}
                 self.missing_details += len(missing)
                 for detail in details:
@@ -456,6 +459,35 @@ def save_state(checkpoint, initial, success):
     temp.replace(checkpoint)
 
 
+def write_applications(sheet, candidates):
+    old = sheet.read()
+    new = reconcile(old, candidates)
+    sheet.write(old, new)
+    added = len(new) - len(old)
+    updated = sum(left != right for left, right in zip(old, new))
+    return added, updated
+
+
+def sync_one(number, apply_id):
+    accounts, spreadsheet_id, credentials = configuration()
+    if number > len(accounts):
+        raise SyncError(f"Кабинет {number} не настроен")
+    client_id, client_secret, account_name = accounts[number - 1]
+    avito = Avito(client_id, client_secret)
+    avito.authenticate()
+    application = next((entry for entry in avito.details([apply_id])
+                        if str(entry["id"]) == apply_id), None)
+    if application is None:
+        raise SyncError(f"Авито не вернул отклик с этим ID для кабинета {number}")
+    title = avito.title(application.get("vacancy_id"))
+    today = datetime.now(MOSCOW).date()
+    row = application_row(application, title, today, account_name)
+    sheet = Sheet(spreadsheet_id, os.getenv("GOOGLE_SHEET_TAB") or DEFAULT_TAB, credentials)
+    added, updated = write_applications(sheet, [row])
+    logging.info("Кабинет %d: проверен один отклик. Добавлено строк: %d. Обновлено или очищено: %d.",
+                 number, added, updated)
+
+
 def sync_account(account, number, sheet, state_dir, today, check_only):
     client_id, client_secret, account_name = account
     avito = Avito(client_id, client_secret)
@@ -479,17 +511,14 @@ def sync_account(account, number, sheet, state_dir, today, check_only):
     for application in avito.responses(start):
         title = avito.title(application.get("vacancy_id"))
         candidates.append(application_row(application, title, today, account_name))
-    old = sheet.read()
-    new = reconcile(old, candidates)
-    sheet.write(old, new)
+    added, updated = write_applications(sheet, candidates)
     if avito.missing_details:
         logging.warning("Кабинет %d: Авито не вернул детали для %d откликов. Дата синхронизации сохранена без изменений.",
                         number, avito.missing_details)
     else:
         save_state(checkpoint, initial, today)
     logging.info("Кабинет %d: обработано откликов: %d. Добавлено строк: %d. Обновлено или очищено: %d.",
-                 number, len(candidates), sum(bool(row[3]) for row in new[len(old):]),
-                 sum(left != right for left, right in zip(old, new)))
+                 number, len(candidates), added, updated)
 
 
 def sync(state_dir, check_only):
@@ -515,17 +544,36 @@ def sync(state_dir, check_only):
 
 
 def main():
-    if sys.argv[1:] not in ([], ["--check"]):
-        raise SyncError("Использование: sync.py [--check]")
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--application-id")
+    parser.add_argument("--account", type=int, choices=(1, 2))
+    options = parser.parse_args()
+    if options.application_id is not None:
+        if not options.application_id.strip() or options.account is None:
+            parser.error("Укажите ID отклика и номер кабинета в --account")
+    elif options.account is not None:
+        parser.error("--account используется только с --application-id")
+
     state_dir = Path(os.getenv("STATE_DIRECTORY", "./state"))
-    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (state_dir / "sync.lock").open("a") as lock:
+    lock_path = state_dir / "sync.lock"
+    if options.application_id is None:
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    elif not lock_path.is_file():
+        raise SyncError("Перед разовой проверкой один раз запустите службу avito-sheets.service")
+    with lock_path.open("a" if options.application_id is None else "r") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if options.application_id is not None:
+                raise SyncError("Сейчас идёт синхронизация. Повторите команду после её завершения.") from None
             logging.info("Синхронизация уже запущена.")
             return
-        sync(state_dir, bool(sys.argv[1:]))
+        if options.application_id is None:
+            sync(state_dir, options.check)
+        else:
+            sync_one(options.account, options.application_id.strip())
 
 
 if __name__ == "__main__":

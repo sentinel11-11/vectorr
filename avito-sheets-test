@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+    echo "Использование: avito-sheets-test НОМЕР_КАБИНЕТА ID_ОТКЛИКА" >&2
+    exit 2
+fi
+
+exec systemd-run --quiet --wait --pipe --collect \
+    --property=EnvironmentFile=/etc/avito-sheets/sync.env \
+    --property=LoadCredential=google.json:/etc/avito-sheets/google.json \
+    --property=ProtectSystem=strict \
+    --property=NoNewPrivileges=yes \
+    --property=SocketBindDeny=any \
+    --setenv=STATE_DIRECTORY=/var/lib/avito-sheets \
+    /opt/avito-sheets/venv/bin/python /opt/avito-sheets/sync.py \
+    --account="$1" --application-id="$2"
